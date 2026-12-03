@@ -30,6 +30,7 @@ See the SCHEDULING INSTRUCTIONS section at the bottom of this file.
 import argparse
 import json
 import os
+import random
 import sys
 import time
 from datetime import datetime
@@ -55,9 +56,16 @@ DATA_DIR               = os.environ.get(
 TRACKER_CACHE_PATH     = os.path.join(DATA_DIR, "tracker_cache.json")
 COLLECTION_CACHE_PATH  = os.path.join(DATA_DIR, "collection_cache.json")
 
-# Seconds to pause between yfinance requests to avoid rate-limiting.
-# Increase if you see HTTP 429 / Too Many Requests errors.
-REQUEST_DELAY_SECONDS  = 1
+# Seconds to pause between symbols to avoid rate-limiting (randomized
+# within this range so requests aren't perfectly evenly spaced).
+REQUEST_DELAY_MIN_SECONDS = 2
+REQUEST_DELAY_MAX_SECONDS = 4
+
+# Retry settings for individual yfinance calls (info/financials/etc.)
+# that get rate-limited. Uses exponential backoff: wait time doubles
+# each retry (e.g. 5s, 10s, 20s for MAX_RETRIES=4).
+MAX_RETRIES           = 4
+BASE_BACKOFF_SECONDS  = 5
 
 # ---------------------------------------------------------------------------
 # Google Sheets helpers
@@ -126,6 +134,28 @@ def _df_to_json(df) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
+# Retry helper
+# ---------------------------------------------------------------------------
+
+def _retry_backoff(func, symbol: str, label: str):
+    """
+    Call func() and retry with exponential backoff if it raises an
+    exception (rate-limit or any other transient yfinance/network error).
+    Raises the final exception if all retries are exhausted.
+    """
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            return func()
+        except Exception as e:
+            if attempt == MAX_RETRIES:
+                raise
+            wait = BASE_BACKOFF_SECONDS * (2 ** (attempt - 1))
+            print(f"    [RETRY] {label} for {symbol} failed ({e}). "
+                  f"Waiting {wait}s before retry {attempt}/{MAX_RETRIES - 1}...")
+            time.sleep(wait)
+
+
+# ---------------------------------------------------------------------------
 # Per-symbol fetch
 # ---------------------------------------------------------------------------
 
@@ -147,9 +177,14 @@ def fetch_symbol(symbol: str) -> dict | None:
     try:
         ticker = yf.Ticker(symbol)
 
-        # ticker.info is already a plain dict — no conversion needed.
-        # Sanitise any non-JSON-serialisable values (rare but possible).
-        raw_info = ticker.info or {}
+        # Each of these is a separate network call to yfinance, so each
+        # gets its own retry-with-backoff in case it gets rate-limited.
+        raw_info      = _retry_backoff(lambda: ticker.info or {}, symbol, "info")
+        financials    = _retry_backoff(lambda: ticker.financials, symbol, "financials")
+        balance_sheet = _retry_backoff(lambda: ticker.balance_sheet, symbol, "balance_sheet")
+        cashflow      = _retry_backoff(lambda: ticker.cashflow, symbol, "cashflow")
+
+        # Sanitise any non-JSON-serialisable values in info (rare but possible).
         info = {}
         for k, v in raw_info.items():
             try:
@@ -160,9 +195,9 @@ def fetch_symbol(symbol: str) -> dict | None:
 
         return {
             "info":          info,
-            "financials":    _df_to_json(ticker.financials),
-            "balance_sheet": _df_to_json(ticker.balance_sheet),
-            "cashflow":      _df_to_json(ticker.cashflow),
+            "financials":    _df_to_json(financials),
+            "balance_sheet": _df_to_json(balance_sheet),
+            "cashflow":      _df_to_json(cashflow),
             "fetched_at":    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
     except Exception as e:
@@ -237,9 +272,10 @@ def refresh(dry_run: bool = False) -> None:
             collection_cache[symbol] = result
             print(f"    OK  Done  (fetched_at={result['fetched_at']})")
 
-        # Polite delay between requests
+              # Polite, randomized delay between symbols
         if i < len(symbols):
-            time.sleep(REQUEST_DELAY_SECONDS)
+            delay = random.uniform(REQUEST_DELAY_MIN_SECONDS, REQUEST_DELAY_MAX_SECONDS)
+            time.sleep(delay)
 
     print()
 
